@@ -25,9 +25,11 @@ ORTHANC_URL = "https://orthanc:8042"
 ORTHANC_AUTH = (os.environ['ORTHANC_USER'], os.environ['ORTHANC_PASSWORD'])
 
 INBOX_DIR = '/data/inbox'
-# Dot-prefixed so it can't collide with a patient ID or Orthanc's own storage directories,
+# Dot-prefixed so they can't collide with a patient ID or Orthanc's own storage directories,
 # which share this volume (see docker-compose.yml).
 RESTORE_DIR = os.path.join(INBOX_DIR, '.restore')
+# One folder per trigger, holding everything that its jobs need.
+SERIES_DIR = os.path.join(INBOX_DIR, '.series')
 
 _RETENTION_RULES = json.loads(os.environ.get('RETENTION_RULES') or '{}')
 _RETENTION_DEFAULT_DAYS = float(os.environ.get('RETENTION_DEFAULT_DAYS') or 0)
@@ -44,7 +46,9 @@ def fetch_series(orthanc_series_id, dest_dir):
     """Download every instance of an Orthanc series into dest_dir. Returns the number of instances."""
     os.makedirs(dest_dir, exist_ok=True)
 
-    instances = requests.get(f"{ORTHANC_URL}/series/{orthanc_series_id}/instances", auth=ORTHANC_AUTH, verify=False).json()
+    response = requests.get(f"{ORTHANC_URL}/series/{orthanc_series_id}/instances", auth=ORTHANC_AUTH, verify=False)
+    response.raise_for_status()
+    instances = response.json()
     for instance in instances:
         instance_id = instance['ID'] if isinstance(instance, dict) else instance
         main_tags = instance.get('MainDicomTags', {}) if isinstance(instance, dict) else {}
@@ -54,9 +58,11 @@ def fetch_series(orthanc_series_id, dest_dir):
         if os.path.isfile(dest):
             continue ## Skip if already fetched (idempotent re-delivery)
 
-        content = requests.get(f"{ORTHANC_URL}/instances/{instance_id}/file", auth=ORTHANC_AUTH, verify=False).content
+        ## The series may have been deleted by now - don't save Orthanc's error page as a .dcm
+        response = requests.get(f"{ORTHANC_URL}/instances/{instance_id}/file", auth=ORTHANC_AUTH, verify=False)
+        response.raise_for_status()
         with open(dest, 'wb') as f:
-            f.write(content)
+            f.write(response.content)
     return len(instances)
 
 
@@ -85,16 +91,21 @@ def delete_series_by_uid(series_uid):
 
 #* ===================== RETENTION =====================
 
+def create_series_dir(series_uid):
+    """
+    Create a unique inbox folder for one trigger. If late slices make a series trigger twice,
+    the first cleanup then can't delete files that the second set of jobs still needs.
+    """
+    os.makedirs(SERIES_DIR, exist_ok=True)
+    return tempfile.mkdtemp(prefix=f"{series_uid}_", dir=SERIES_DIR)
+
+
 def _is_inbox_series_dir(path):
     """
-    True only for <INBOX_DIR>/<patient>/<study>/<series>[/...] - the inbox shares its volume with
-    Orthanc's own storage, so never delete anything shallower than a single series' directory.
+    True only for a direct child of SERIES_DIR - the inbox shares its volume with Orthanc's own
+    storage, so never delete anything else.
     """
-    real = os.path.realpath(path)
-    inbox = os.path.realpath(INBOX_DIR)
-    if os.path.commonpath([real, inbox]) != inbox:
-        return False
-    return len(os.path.relpath(real, inbox).split(os.sep)) >= 3
+    return os.path.dirname(os.path.realpath(path)) == os.path.realpath(SERIES_DIR)
 
 
 def cleanup_series(ctx):
@@ -106,7 +117,7 @@ def cleanup_series(ctx):
     """
     inbox_dir = ctx['inbox_dir']
     if not _is_inbox_series_dir(inbox_dir):
-        logger.error(f"Refusing to delete {inbox_dir} - not a series directory inside {INBOX_DIR}")
+        logger.error(f"Refusing to delete {inbox_dir} - not a series directory inside {SERIES_DIR}")
     elif os.path.isdir(inbox_dir):
         shutil.rmtree(inbox_dir)
         logger.info(f"Removed inbox copy: {inbox_dir}")
@@ -114,25 +125,6 @@ def cleanup_series(ctx):
     if ctx['retention_days'] == 0:
         for orthanc_series_id in ctx['orthanc_series_ids']:
             delete_series(orthanc_series_id)
-
-
-def on_pipeline_root_failure(job, connection, type, value, traceback):
-    """
-    RQ on_failure callback for the first job of an Orthanc pipeline (spine for CT, register for
-    CBCT). Its dependent segment jobs - and the cleanup job waiting on them - would otherwise
-    stay deferred forever (Dependency(allow_failure=True) doesn't count deferred/canceled jobs as
-    done), so cancel them and clean up straight away.
-    """
-    from rq.job import Job
-    from rq.exceptions import NoSuchJobError, InvalidJobOperation
-
-    ctx = job.meta['cleanup_ctx']
-    for job_id in ctx.get('dependent_job_ids', []):
-        try:
-            Job.fetch(job_id, connection=connection).cancel()
-        except (NoSuchJobError, InvalidJobOperation):
-            pass
-    cleanup_series(ctx)
 
 
 @contextmanager

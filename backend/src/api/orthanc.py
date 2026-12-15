@@ -3,17 +3,16 @@ Orthanc endpoints
 
 """
 import os
-import uuid
 import logging
 import dill
 import pydicom
 from flask import Blueprint, request, make_response, jsonify, current_app
-from rq import Queue, Callback
-from rq.job import Dependency
+from rq import Queue
+from rq.job import Dependency, Job
 
 from abcTK.constants import UNASSIGNED_PROJECT
-from abcTK.orthanc_client import (INBOX_DIR, fetch_series, lookup_series, delete_series, retention_days,
-                                  cleanup_series, on_pipeline_root_failure)
+from abcTK.orthanc_client import (create_series_dir, fetch_series, lookup_series, delete_series, retention_days,
+                                  cleanup_series)
 
 bp = Blueprint('/api/orthanc', __name__)
 logger = logging.getLogger(__name__)
@@ -52,7 +51,7 @@ def handle_trigger():
         }), 200)
 
     ## Everything for this series' pipeline lives under series_dir, so cleanup is a single rmtree
-    series_dir = os.path.join(INBOX_DIR, patient_id, study_uid, series_uid)
+    series_dir = create_series_dir(series_uid)
     image_path = os.path.join(series_dir, modality)
     cleanup_ctx = {"inbox_dir": series_dir, "orthanc_series_ids": [orthanc_series_id], "retention_days": days}
 
@@ -92,30 +91,31 @@ def _submit_pipeline(root_func, root_queue, root_body, segment_bodies, cleanup_c
     """
     Enqueue root job -> segment jobs (one per body) -> cleanup job.
 
-    The cleanup job waits for every segment job whether it succeeds or fails. If the root job
-    fails, its segment jobs never run (and so the cleanup job would never become ready), so the
-    root job's on_failure callback cancels them and cleans up instead - job IDs are generated
-    up front so the callback knows what to cancel.
+    Segment jobs run even if the root job fails, and then fail themselves because there are no
+    labels/registration to use. Otherwise they'd stay deferred forever, and so would the cleanup
+    job that waits for them. Unlike an on_failure callback, this also covers a killed worker.
     """
     from app import redis
     from abcTK.inference.segment import infer_segment
 
-    segment_ids = [str(uuid.uuid4()) for _ in segment_bodies]
-    cleanup_id = str(uuid.uuid4())
-    cleanup_ctx = {**cleanup_ctx, "dependent_job_ids": segment_ids + [cleanup_id]}
+    root = Queue(root_queue, connection=redis, serializer=dill).enqueue(root_func, root_body, job_timeout=300)
+    job_ids = [root.id]
 
-    root = Queue(root_queue, connection=redis, serializer=dill).enqueue(
-        root_func, root_body, job_timeout=300, meta={"cleanup_ctx": cleanup_ctx},
-        on_failure=Callback(on_pipeline_root_failure, timeout=300))
-
-    segment_queue = Queue('default', connection=redis, serializer=dill)
-    for body, job_id in zip(segment_bodies, segment_ids):
+    queue = Queue('default', connection=redis, serializer=dill)
+    for body in segment_bodies:
         logger.info(f"Submitting: {body}")
-        segment_queue.enqueue(infer_segment, body, depends_on=root.id, job_id=job_id)
+        segment = queue.enqueue(infer_segment, body, depends_on=Dependency(jobs=[root.id], allow_failure=True))
+        job_ids.append(segment.id)
 
-    Queue('low', connection=redis, serializer=dill).enqueue(
-        cleanup_series, cleanup_ctx, job_id=cleanup_id,
-        depends_on=Dependency(jobs=segment_ids or [root.id], allow_failure=True))
+    ## Front of the queue, to free the space before starting on the next scans
+    queue.enqueue(cleanup_series, cleanup_ctx,
+                  depends_on=Dependency(jobs=job_ids, allow_failure=True, enqueue_at_front=True))
+
+    ## RQ only releases dependents at the moment a job fails, so anything queued after that
+    ## would be stuck. Release them here (it's safe for cleanup to run twice).
+    for job in Job.fetch_many(job_ids, connection=redis, serializer=dill):
+        if job is not None and job.is_failed:
+            queue.enqueue_dependents(job)
 
 
 def _submit_ct(image_path, patient_id, series_uid, cleanup_ctx):
